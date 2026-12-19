@@ -31,7 +31,7 @@ final class GreeterTest extends TestCase
 
     public function testGreets(): void
     {
-        $greeter = self::restate()->ingressClient()->serviceClient('Greeter');
+        $greeter = self::restate()->ingressClient()->serviceClient('Hello');
 
         self::assertSame('Hello Mary', $greeter->request('greet', 'Mary')->call());
     }
@@ -49,7 +49,7 @@ Without PHPUnit, `RestateTestEnvironment::start(PhpCliServer::forScript(...))` r
 
 ## Documentation
 
-See [Testing](https://github.com/restate-php/restate/blob/main/docs/develop/testing.md) for every option, and the [documentation](https://github.com/restate-php/restate/blob/main/docs/README.md) for the rest of the SDK.
+Try the [PHPUnit tutorial](https://github.com/restate-php/restate/blob/main/docs/tutorials/testing-services.md). See [Testing](https://github.com/restate-php/restate/blob/main/docs/develop/testing.md) for every option, and the [documentation](https://github.com/restate-php/restate/blob/main/docs/README.md) for the rest of the SDK.
 
 This repository is a read-only subtree split of [restate-php/restate](https://github.com/restate-php/restate). Report issues and send pull requests there.
 

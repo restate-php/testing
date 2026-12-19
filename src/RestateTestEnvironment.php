@@ -10,9 +10,11 @@ use Psr\Http\Message\StreamFactoryInterface;
 use Restate\Ingress\IngressClient;
 use Restate\Serde;
 use Restate\Testing\Internal\Commands;
-use Restate\Testing\Internal\ExtensionLocator;
+use Restate\Testing\Internal\EndpointInstance;
 use Restate\Testing\Internal\Http;
 use Restate\Testing\Internal\Process;
+use Restate\Testing\Internal\Startup;
+use Restate\Testing\Internal\Validate;
 
 /**
  * A real Restate server and your endpoint, started for tests: Restate runs in a container (a
@@ -20,6 +22,9 @@ use Restate\Testing\Internal\Process;
  * {@see RestateProcess}, `restate-server`), the endpoint runs as a {@see PhpCliServer} on the test host or as an
  * {@see EndpointContainer}, and the endpoint is registered with Restate. Drive it through {@see ingressClient()} like
  * production code would. A {@see RestateProcess} with a {@see PhpCliServer} needs no container runtime.
+ *
+ * Use {@see startWithEndpoints()} to serve several endpoints on independent listeners. Select one with
+ * {@see endpoint()}; unqualified endpoint operations require exactly one listener.
  *
  * Either side can also run outside the harness, already started (by `devenv up`, for example): an
  * {@see ExternalRestate} and an {@see ExternalEndpoint} are waited for, registered and read, never started, stopped
@@ -53,28 +58,12 @@ final class RestateTestEnvironment
     /** How Restate in a container reaches the test host; the harness adds the name (`--add-host`). */
     private const string CONTAINER_HOST = 'host.docker.internal';
 
-    /** Where the endpoint listens by default: everywhere for a Restate container to reach it, else loopback only. */
-    private const string DEFAULT_BIND_ADDRESS = '0.0.0.0';
-
-    private const string PROCESS_BIND_ADDRESS = '127.0.0.1';
-
     /** The node name of a Restate process: fixed, since Restate refuses data written under another name. */
     private const string PROCESS_NODE_NAME = 'restate-php-test';
-
-    private const string BIND_ADDRESS_VARIABLE = 'RESTATE_PHP_TEST_BIND';
 
     private const int RESTATE_LOG_TAIL_LINES = 100;
 
     private const int ENDPOINT_LOG_TAIL_LINES = 200;
-
-    /**
-     * How often a port is chosen again when something else took it between choosing and binding it (the harness
-     * picks free ports itself, so that they survive restarts).
-     */
-    private const int PORT_ATTEMPTS = 5;
-
-    /** What `docker`, `podman` and `php -S` report when the port they should listen on is taken. */
-    private const string PORT_TAKEN = '/address already in use|port is already allocated/i';
 
     /** @var array<string, self|TestEnvironmentException> */
     private static array $shared = [];
@@ -83,16 +72,8 @@ final class RestateTestEnvironment
 
     private readonly string $workDir;
 
-    private readonly string $bindAddress;
-
-    private ?Process $endpointProcess = null;
-
-    private ?int $endpointPort = null;
-
-    /** Where the endpoint log was when the endpoint was last started. */
-    private int $endpointLaunchOffset = 0;
-
-    private bool $preflighted = false;
+    /** @var array<string, EndpointInstance> */
+    private array $endpoints = [];
 
     private ?string $restateContainer = null;
 
@@ -101,8 +82,6 @@ final class RestateTestEnvironment
 
     /** Where the Restate log was when the Restate process was last started. */
     private int $restateLaunchOffset = 0;
-
-    private ?string $endpointContainer = null;
 
     private ?int $ingressPort = null;
 
@@ -120,16 +99,10 @@ final class RestateTestEnvironment
      * @param ?string $restateBinary the `restate-server` of a {@see RestateProcess}, resolved
      */
     private function __construct(
-        private readonly PhpCliServer|EndpointContainer|ExternalEndpoint $endpoint,
         private readonly RestateContainer|RestateProcess|ExternalRestate $restate,
         private readonly ?string $runtime,
         private readonly ?string $restateBinary = null,
     ) {
-        $bindAddress = ($endpoint instanceof ExternalEndpoint ? null : $endpoint->bindAddress) ?? getenv(self::BIND_ADDRESS_VARIABLE);
-        $this->bindAddress = is_string($bindAddress) && $bindAddress !== ''
-            ? $bindAddress
-            : ($this->restateOnTestHost() ? self::PROCESS_BIND_ADDRESS : self::DEFAULT_BIND_ADDRESS);
-
         $this->workDir = sys_get_temp_dir() . '/restate-php-test-' . bin2hex(random_bytes(6));
         if (!@mkdir($this->workDir, 0o700, true)) {
             throw new TestEnvironmentException("Could not create the scratch directory {$this->workDir}.");
@@ -146,13 +119,24 @@ final class RestateTestEnvironment
      */
     public static function start(PhpCliServer|EndpointContainer|ExternalEndpoint $endpoint, RestateContainer|RestateProcess|ExternalRestate|null $restate = null): self
     {
+        return self::startWithEndpoints(['default' => $endpoint], $restate);
+    }
+
+    /**
+     * Start one Restate and register every listener. Names are local to the test; each listener serves its own manifest.
+     *
+     * @param array<string, PhpCliServer|EndpointContainer|ExternalEndpoint> $endpoints
+     */
+    public static function startWithEndpoints(array $endpoints, RestateContainer|RestateProcess|ExternalRestate|null $restate = null): self
+    {
+        Validate::endpoints($endpoints);
         $restate ??= RestateContainer::default();
+        $container = array_find_key($endpoints, static fn ($endpoint): bool => $endpoint instanceof EndpointContainer);
         $environment = new self(
-            $endpoint,
             $restate,
             match (true) {
                 $restate instanceof RestateContainer => self::findRuntime($restate->containerRuntime),
-                $endpoint instanceof EndpointContainer => self::findRuntime(null),
+                $container !== null => self::findRuntime(null, $container),
                 default => null,
             },
             $restate instanceof RestateProcess ? self::findRestateServer($restate->binary) : null,
@@ -161,12 +145,18 @@ final class RestateTestEnvironment
         self::installSignalHandlers();
 
         try {
-            $environment->boot();
+            $environment->boot($endpoints);
         } catch (\Throwable $exception) {
-            $logs = $environment->logTails();
-            $environment->stop();
+            try {
+                $logs = $environment->logTails();
+            } finally {
+                $environment->stop();
+            }
 
-            throw new TestEnvironmentException($exception->getMessage() . $logs, 0, $exception);
+            // Keep a refused registration directly accessible through getPrevious(), alongside the named diagnostic.
+            $cause = $exception->getPrevious() instanceof DeploymentRegistrationException ? $exception->getPrevious() : $exception;
+
+            throw new TestEnvironmentException($exception->getMessage() . $logs, 0, $cause);
         }
 
         return $environment;
@@ -179,8 +169,21 @@ final class RestateTestEnvironment
      */
     public static function shared(PhpCliServer|EndpointContainer|ExternalEndpoint $endpoint, RestateContainer|RestateProcess|ExternalRestate|null $restate = null): self
     {
+        return self::sharedWithEndpoints(['default' => $endpoint], $restate);
+    }
+
+    /**
+     * Like {@see shared()}, keyed by the complete set of named configurations and the Restate configuration.
+     *
+     * @param array<string, PhpCliServer|EndpointContainer|ExternalEndpoint> $endpoints
+     */
+    public static function sharedWithEndpoints(array $endpoints, RestateContainer|RestateProcess|ExternalRestate|null $restate = null): self
+    {
+        Validate::endpoints($endpoints);
         $restate ??= RestateContainer::default();
-        $key = hash('sha256', serialize([$endpoint, $restate]));
+        $configurations = array_map(serialize(...), $endpoints);
+        ksort($configurations, SORT_STRING);
+        $key = hash('sha256', serialize([$configurations, $restate]));
 
         $entry = self::$shared[$key] ?? null;
         if ($entry instanceof TestEnvironmentException) {
@@ -191,7 +194,7 @@ final class RestateTestEnvironment
         }
 
         try {
-            return self::$shared[$key] = self::start($endpoint, $restate);
+            return self::$shared[$key] = self::startWithEndpoints($endpoints, $restate);
         } catch (TestEnvironmentException $exception) {
             self::$shared[$key] = $exception;
 
@@ -239,14 +242,29 @@ final class RestateTestEnvironment
         };
     }
 
+    /** Select a listener by its local name. {@see start()} names its one listener `default`. */
+    public function endpoint(string $name): EndpointHandle
+    {
+        return $this->endpoints[$name] ?? throw new TestEnvironmentException(sprintf(
+            'Unknown endpoint "%s". Available endpoints: %s.',
+            $name,
+            implode(', ', array_keys($this->endpoints)),
+        ));
+    }
+
+    private function onlyEndpoint(): EndpointHandle
+    {
+        if (count($this->endpoints) !== 1) {
+            throw new TestEnvironmentException('Select a listener with endpoint($name). Available endpoints: ' . implode(', ', array_keys($this->endpoints)) . '.');
+        }
+
+        return $this->endpoints[array_key_first($this->endpoints)];
+    }
+
     /** The endpoint (including its configured path) as reached from the test process. */
     public function endpointUrl(): string
     {
-        if ($this->endpoint instanceof ExternalEndpoint) {
-            return $this->endpoint->url;
-        }
-
-        return 'http://' . Commands::reachableHost($this->bindAddress) . ':' . $this->endpointPort() . $this->endpoint->path;
+        return $this->onlyEndpoint()->url();
     }
 
     /**
@@ -256,11 +274,7 @@ final class RestateTestEnvironment
      */
     public function endpointPort(): int
     {
-        if ($this->endpoint instanceof ExternalEndpoint) {
-            return $this->endpoint->port();
-        }
-
-        return $this->endpointPort ?? throw new TestEnvironmentException('The endpoint is not running.');
+        return $this->onlyEndpoint()->port();
     }
 
     /**
@@ -269,11 +283,7 @@ final class RestateTestEnvironment
      */
     public function isEndpointRunning(): bool
     {
-        if ($this->endpoint instanceof ExternalEndpoint) {
-            return Http::isOk('GET', $this->endpointUrl() . '/health');
-        }
-
-        return $this->endpointProcess?->isRunning() ?? false;
+        return $this->onlyEndpoint()->isRunning();
     }
 
     /**
@@ -284,11 +294,7 @@ final class RestateTestEnvironment
      */
     public function containerRuntime(): string
     {
-        return $this->runtime ?? throw new TestEnvironmentException(sprintf(
-            'The harness runs nothing in a container: Restate is %s and the endpoint %s.',
-            $this->restate instanceof ExternalRestate ? 'external (ExternalRestate)' : 'a process (RestateProcess)',
-            $this->endpoint instanceof ExternalEndpoint ? 'external (ExternalEndpoint)' : 'a PhpCliServer',
-        ));
+        return $this->runtime ?? throw new TestEnvironmentException('The harness runs nothing in a container.');
     }
 
     /**
@@ -312,7 +318,7 @@ final class RestateTestEnvironment
      */
     public function endpointContainerName(): ?string
     {
-        return $this->endpointContainer;
+        return $this->onlyEndpoint()->containerName();
     }
 
     /**
@@ -359,21 +365,7 @@ final class RestateTestEnvironment
      */
     public function registerEndpoint(string $path = ''): string
     {
-        if ($this->endpoint instanceof ExternalEndpoint) {
-            return $this->registerDeployment($this->endpoint->uriForRestate() . $path, http2: $this->endpoint->http2);
-        }
-
-        // A Restate process reaches the endpoint where it listens (loopback by default); a container, through the host.
-        $host = match (true) {
-            $this->restate instanceof RestateProcess => Commands::reachableHost($this->bindAddress),
-            $this->restate instanceof ExternalRestate => $this->restate->testHost,
-            default => self::CONTAINER_HOST,
-        };
-
-        return $this->registerDeployment(
-            'http://' . $host . ':' . $this->endpointPort() . $this->endpoint->path . $path,
-            http2: $this->endpoint instanceof EndpointContainer && $this->endpoint->http2,
-        );
+        return $this->onlyEndpoint()->register($path);
     }
 
     /**
@@ -513,8 +505,8 @@ final class RestateTestEnvironment
     }
 
     /**
-     * Wait until Restate is ready (admin and ingress health, the partition processor answering a query) and, while
-     * it runs, the endpoint is healthy. {@see start()} and the lifecycle methods wait for this themselves.
+     * Wait until Restate is ready (admin and ingress health, the partition processor answering a query) and each
+     * endpoint is healthy, excluding listeners killed with {@see EndpointHandle::kill()}.
      *
      * @param ?float $timeoutSeconds null is the {@see RestateContainer::withStartupTimeout()} timeout
      */
@@ -522,9 +514,7 @@ final class RestateTestEnvironment
     {
         $deadline = $this->deadline($timeoutSeconds);
         $this->waitUntilRestateReady($deadline);
-        if ($this->endpointProcess !== null || $this->endpoint instanceof ExternalEndpoint) {
-            $this->waitUntilEndpointHealthy($deadline);
-        }
+        $this->forEachEndpoint(static fn (EndpointInstance $endpoint) => $endpoint->waitUntilReady($deadline));
     }
 
     /**
@@ -558,12 +548,12 @@ final class RestateTestEnvironment
         }
 
         if ($graceful) {
-            $this->containerCommand(Commands::stopContainer($this->containerRuntime(), $name, $stopTimeoutSeconds), 'stop Restate');
+            Startup::containerCommand(Commands::stopContainer($this->containerRuntime(), $name, $stopTimeoutSeconds), 'stop Restate');
         } else {
-            $this->containerCommand(Commands::signalContainer($this->containerRuntime(), $name, 9), 'kill Restate');
-            $this->containerCommand(Commands::container($this->containerRuntime(), 'wait', $name), 'wait for Restate to exit');
+            Startup::containerCommand(Commands::signalContainer($this->containerRuntime(), $name, 9), 'kill Restate');
+            Startup::containerCommand(Commands::container($this->containerRuntime(), 'wait', $name), 'wait for Restate to exit');
         }
-        $this->containerCommand(Commands::container($this->containerRuntime(), 'start', $name), 'start Restate again');
+        Startup::containerCommand(Commands::container($this->containerRuntime(), 'start', $name), 'start Restate again');
         $this->waitUntilRestateReady($this->deadline($timeoutSeconds));
     }
 
@@ -578,7 +568,7 @@ final class RestateTestEnvironment
         if ($this->restate instanceof RestateProcess) {
             ($this->restateProcess ?? throw new TestEnvironmentException('Restate is not running.'))->signal(Process::signalNumber('STOP'));
         } else {
-            $this->containerCommand(Commands::container($this->containerRuntime(), 'pause', $this->restateContainerName()), 'pause Restate');
+            Startup::containerCommand(Commands::container($this->containerRuntime(), 'pause', $this->restateContainerName()), 'pause Restate');
         }
         $this->restatePaused = true;
     }
@@ -593,7 +583,7 @@ final class RestateTestEnvironment
         if ($this->restate instanceof RestateProcess) {
             ($this->restateProcess ?? throw new TestEnvironmentException('Restate is not running.'))->signal(Process::signalNumber('CONT'));
         } else {
-            $this->containerCommand(Commands::container($this->containerRuntime(), 'unpause', $this->restateContainerName()), 'unpause Restate');
+            Startup::containerCommand(Commands::container($this->containerRuntime(), 'unpause', $this->restateContainerName()), 'unpause Restate');
         }
         $this->restatePaused = false;
         $this->waitUntilRestateReady($this->deadline($timeoutSeconds));
@@ -605,11 +595,7 @@ final class RestateTestEnvironment
      */
     public function killEndpoint(): void
     {
-        $this->requireOwnEndpoint('cannot be killed');
-        if ($this->endpointContainer !== null) {
-            Process::run(Commands::signalContainer($this->containerRuntime(), $this->endpointContainer, 9));
-        }
-        $this->discardEndpoint();
+        $this->onlyEndpoint()->kill();
     }
 
     /**
@@ -618,18 +604,7 @@ final class RestateTestEnvironment
      */
     public function startEndpoint(?float $timeoutSeconds = null): void
     {
-        $this->requireOwnEndpoint('cannot be started');
-        if ($this->endpointPort === null) {
-            throw new TestEnvironmentException('The environment is not running.');
-        }
-        if ($this->isEndpointRunning()) {
-            throw new TestEnvironmentException('The endpoint is already running.');
-        }
-        $this->discardEndpoint();
-
-        $deadline = $this->deadline($timeoutSeconds);
-        $this->launchEndpoint();
-        $this->waitUntilEndpointHealthy($deadline, movePortIfTaken: false);
+        $this->onlyEndpoint()->start($timeoutSeconds);
     }
 
     /**
@@ -638,17 +613,7 @@ final class RestateTestEnvironment
      */
     public function restartEndpoint(bool $graceful = false, int $stopTimeoutSeconds = 10, ?float $timeoutSeconds = null): void
     {
-        $this->requireOwnEndpoint('cannot be restarted');
-        if ($graceful) {
-            if ($this->endpointContainer !== null) {
-                Process::run(Commands::stopContainer($this->containerRuntime(), $this->endpointContainer, $stopTimeoutSeconds));
-            }
-            $this->endpointProcess?->stop($stopTimeoutSeconds);
-            $this->discardEndpoint();
-        } else {
-            $this->killEndpoint();
-        }
-        $this->startEndpoint($timeoutSeconds);
+        $this->onlyEndpoint()->restart($graceful, $stopTimeoutSeconds, $timeoutSeconds);
     }
 
     /**
@@ -658,14 +623,7 @@ final class RestateTestEnvironment
      */
     public function signalEndpoint(int $signal): void
     {
-        $this->requireOwnEndpoint('cannot be signalled');
-        if ($this->endpointContainer !== null) {
-            $this->containerCommand(Commands::signalContainer($this->containerRuntime(), $this->endpointContainer, $signal), "send signal {$signal} to the endpoint container");
-
-            return;
-        }
-
-        ($this->endpointProcess ?? throw new TestEnvironmentException('The endpoint is not running.'))->signal($signal);
+        $this->onlyEndpoint()->signal($signal);
     }
 
     /** The Restate server version as its admin API reports it, for example `1.8.1`. */
@@ -685,9 +643,7 @@ final class RestateTestEnvironment
     /** The size of the endpoint log so far: pass it to {@see endpointLog()} to read only what follows. */
     public function endpointLogSize(): int
     {
-        clearstatcache(true, $this->endpointLogPath());
-
-        return is_file($this->endpointLogPath()) ? (int) filesize($this->endpointLogPath()) : 0;
+        return $this->onlyEndpoint()->logSize();
     }
 
     /**
@@ -696,7 +652,7 @@ final class RestateTestEnvironment
      */
     public function endpointLog(int $offset = 0): string
     {
-        return is_file($this->endpointLogPath()) ? (string) @file_get_contents($this->endpointLogPath(), offset: $offset) : '';
+        return $this->onlyEndpoint()->log($offset);
     }
 
     /**
@@ -720,14 +676,24 @@ final class RestateTestEnvironment
         return $stdout . $stderr;
     }
 
-    /** Write the tail of the Restate log and the endpoint log (from the given offset) to stderr, for a failed test. */
-    public function dumpLogs(int $endpointLogOffset = 0): void
+    /** @return array<string, int> the current byte offset of each endpoint's log, for {@see dumpLogs()} */
+    public function endpointLogOffsets(): array
+    {
+        return array_map(static fn (EndpointInstance $endpoint): int => $endpoint->logSize(), $this->endpoints);
+    }
+
+    /**
+     * Write the Restate and endpoint log tails to stderr, for a failed test.
+     *
+     * @param int|array<string, int> $endpointLogOffset a byte offset or the map from {@see endpointLogOffsets()}
+     */
+    public function dumpLogs(int|array $endpointLogOffset = 0): void
     {
         fwrite(STDERR, $this->logTails($endpointLogOffset));
     }
 
     /**
-     * Remove the containers, stop Restate and the endpoint, and delete the scratch directory. Idempotent. An
+     * Remove the containers, stop Restate and the endpoints, and delete the scratch directory. Idempotent. An
      * {@see ExternalRestate} and an {@see ExternalEndpoint} keep running.
      */
     public function stop(): void
@@ -737,6 +703,26 @@ final class RestateTestEnvironment
         }
         $this->stopped = true;
 
+        try {
+            $this->stopRestate();
+        } finally {
+            $failure = null;
+            foreach ($this->endpoints as $endpoint) {
+                try {
+                    $endpoint->close();
+                } catch (\Throwable $exception) {
+                    $failure ??= $exception;
+                }
+            }
+            self::removeDirectory($this->workDir);
+            if ($failure !== null) {
+                throw $failure;
+            }
+        }
+    }
+
+    private function stopRestate(): void
+    {
         if ($this->restateProcess !== null) {
             // A stopped process only acts on SIGTERM once it runs again.
             if ($this->restatePaused) {
@@ -748,131 +734,49 @@ final class RestateTestEnvironment
         if ($this->restateContainer !== null && $this->restatePaused) {
             Process::run(Commands::container($this->containerRuntime(), 'unpause', $this->restateContainer));
         }
-        foreach ([$this->restateContainer, $this->endpointContainer] as $container) {
-            if ($container !== null) {
-                Process::run(Commands::removeContainer($this->containerRuntime(), $container));
-            }
+        if ($this->restateContainer !== null) {
+            Process::run(Commands::removeContainer($this->containerRuntime(), $this->restateContainer));
         }
-
-        $this->endpointProcess?->stop();
-        $this->endpointProcess = null;
-
-        self::removeDirectory($this->workDir);
     }
 
-    private function boot(): void
+    /** @param array<string, PhpCliServer|EndpointContainer|ExternalEndpoint> $endpoints */
+    private function boot(array $endpoints): void
     {
-        $this->pullMissingImages();
-        $deadline = $this->deadline(null);
-
-        if (!$this->endpoint instanceof ExternalEndpoint) {
-            $this->endpointPort = self::freePort($this->bindAddress);
-            $this->launchEndpoint();
-        }
-        $this->startRestate();
-
-        // The endpoint was started first: fail early when it exits meanwhile.
-        $this->waitUntilRestateReady($deadline, watchEndpoint: true, movePortsIfTaken: true);
-        $this->waitUntilEndpointHealthy($deadline, movePortIfTaken: true);
-
-        $this->registerEndpoint();
-    }
-
-    /**
-     * Pull the Restate image and the endpoint's when the runtime does not have them, before the startup timeout
-     * starts: `run` would pull them itself, and a pull on a fresh machine can take longer than the timeout.
-     */
-    private function pullMissingImages(): void
-    {
+        // Pull before the startup timeout starts: a pull on a fresh machine can take longer than the timeout.
         $images = [];
         if ($this->restate instanceof RestateContainer) {
-            $images[] = $this->restate->image;
+            $images['Restate'] = $this->restate->image;
         }
-        if ($this->endpoint instanceof EndpointContainer) {
-            $images[] = $this->endpoint->image;
-        }
-        foreach (array_unique($images) as $image) {
-            if (Process::run(Commands::inspectImage($this->containerRuntime(), $image))[0] !== 0) {
-                $this->containerCommand(Commands::pullImage($this->containerRuntime(), $image), "pull {$image}");
+        foreach ($endpoints as $name => $config) {
+            $logPath = $this->workDir . '/endpoint-' . count($this->endpoints) . '.log';
+            $this->endpoints[$name] = new EndpointInstance($this, $config, $this->restate, $logPath);
+            if ($config instanceof EndpointContainer) {
+                $images["endpoint \"{$name}\""] = $config->image;
             }
         }
-    }
-
-    private function launchEndpoint(): void
-    {
-        $this->endpointLaunchOffset = $this->endpointLogSize();
-        match (true) {
-            $this->endpoint instanceof PhpCliServer => $this->startPhpCliServer($this->endpoint),
-            $this->endpoint instanceof EndpointContainer => $this->startEndpointContainer($this->endpoint),
-            default => throw new \LogicException('The harness does not start an external endpoint.'),
-        };
-    }
-
-    /** Forget the endpoint process after killing whatever is left of it, and remove its container. */
-    private function discardEndpoint(): void
-    {
-        $this->endpointProcess?->kill();
-        $this->endpointProcess = null;
-
-        if ($this->endpointContainer !== null) {
-            Process::run(Commands::removeContainer($this->containerRuntime(), $this->endpointContainer));
-            $this->endpointContainer = null;
-        }
-    }
-
-    private function startPhpCliServer(PhpCliServer $server): void
-    {
-        $php = $server->phpBinary ?? PHP_BINARY;
-        $extension = ExtensionLocator::locate($server->extensionPath, ExtensionLocator::fromEnvironment(), self::projectRoot());
-        $environment = [...$server->environment, 'PHP_CLI_SERVER_WORKERS' => (string) $server->workers];
-        if (!$this->preflighted) {
-            $this->preflight($php, $extension, $server, $environment);
-            $this->preflighted = true;
+        foreach (array_unique($images) as $owner => $image) {
+            if (Process::run(Commands::inspectImage($this->containerRuntime(), $image))[0] !== 0) {
+                Startup::containerCommand(Commands::pullImage($this->containerRuntime(), $image), "pull {$image} for {$owner}");
+            }
         }
 
-        $this->endpointProcess = Process::start(
-            Commands::phpCliServer($server, $php, $extension, $this->bindAddress, $this->endpointPort()),
-            $this->endpointLogPath(),
-            $environment,
-            $server->workingDirectory,
-        );
+        $deadline = $this->deadline(null);
+        $this->startRestate();
+        $this->forEachEndpoint(static fn (EndpointInstance $endpoint) => $endpoint->boot($deadline));
+        $this->waitUntilRestateReady($deadline, movePortsIfTaken: true);
+        $this->forEachEndpoint(static fn (EndpointInstance $endpoint) => $endpoint->register());
     }
 
-    /**
-     * Build an endpoint in a throwaway process with the server's PHP, extension and ini settings, so that an
-     * extension that does not load, or does not match this package, fails here with its own message.
-     *
-     * @param array<string, string> $environment
-     */
-    private function preflight(string $php, ?string $extension, PhpCliServer $server, array $environment): void
+    /** @param \Closure(EndpointInstance): mixed $operation */
+    private function forEachEndpoint(\Closure $operation): void
     {
-        $autoloader = self::composerAutoloader();
-        $code = $autoloader !== null
-            ? sprintf('require %s; \Restate\Endpoint::builder()->build();', var_export($autoloader, true))
-            : sprintf('if (!extension_loaded(%s)) { fwrite(STDERR, "The Restate PHP extension is not loaded.\n"); exit(1); }', var_export(ExtensionLocator::MODULE_NAME, true));
-
-        $command = Commands::php($server, $php, $extension);
-        [$exitCode, $stdout, $stderr] = Process::run([...$command, '-r', $code], $environment, $server->workingDirectory);
-        if ($exitCode !== 0) {
-            throw new TestEnvironmentException(sprintf(
-                "The Restate PHP extension does not load in `%s`:\n%s\nInstall it for %s with PIE (`pie install restate/ext-restate`), "
-                . 'which also enables it in its php.ini, or point the harness at a module with PhpCliServer::withExtension() or %s.',
-                implode(' ', $command),
-                trim($stdout . $stderr),
-                $php,
-                ExtensionLocator::ENVIRONMENT_VARIABLE,
-            ));
+        foreach ($this->endpoints as $name => $endpoint) {
+            try {
+                $operation($endpoint);
+            } catch (\Throwable $exception) {
+                throw new TestEnvironmentException("Endpoint \"{$name}\": " . $exception->getMessage(), 0, $exception);
+            }
         }
-    }
-
-    private function startEndpointContainer(EndpointContainer $container): void
-    {
-        // A new name for every start: the runtime may still be removing the previous container (`--rm`).
-        $this->endpointContainer = 'restate-php-test-endpoint-' . bin2hex(random_bytes(4));
-        $this->endpointProcess = Process::start(
-            Commands::endpointContainer($this->containerRuntime(), $container, $this->endpointContainer, $this->bindAddress, $this->endpointPort()),
-            $this->endpointLogPath(),
-        );
     }
 
     /**
@@ -886,14 +790,14 @@ final class RestateTestEnvironment
             return;
         }
         if ($this->restate instanceof RestateProcess) {
-            [$this->ingressPort, $this->adminPort, $this->nodePort] = self::freePorts('127.0.0.1', 3);
+            [$this->ingressPort, $this->adminPort, $this->nodePort] = Startup::freePorts('127.0.0.1', 3);
             $this->launchRestateProcess();
 
             return;
         }
 
         for ($attempt = 1; ; $attempt++) {
-            [$ingressPort, $adminPort] = self::freePorts('127.0.0.1', 2);
+            [$ingressPort, $adminPort] = Startup::freePorts('127.0.0.1', 2);
             $name = 'restate-php-test-' . bin2hex(random_bytes(4));
             [$exitCode, $stdout, $stderr] = Process::run(Commands::restate($this->containerRuntime(), $this->restate, $name, $ingressPort, $adminPort));
             if ($exitCode === 0) {
@@ -907,7 +811,7 @@ final class RestateTestEnvironment
             // The runtime may have created the container before it failed to start it.
             Process::run(Commands::removeContainer($this->containerRuntime(), $name));
             $output = trim($stdout . $stderr);
-            if ($attempt >= self::PORT_ATTEMPTS || preg_match(self::PORT_TAKEN, $output) !== 1) {
+            if ($attempt >= Startup::PORT_ATTEMPTS || preg_match(Startup::PORT_TAKEN, $output) !== 1) {
                 throw new TestEnvironmentException("`{$this->containerRuntime()} run {$this->restate->image}` failed (exit {$exitCode}):\n{$output}");
             }
         }
@@ -917,11 +821,11 @@ final class RestateTestEnvironment
      * A Restate process that exits because a port is taken is started again: on new ports before anything is
      * registered (`$movePortsIfTaken`), else on the same ones once they are free.
      */
-    private function waitUntilRestateReady(float $deadline, bool $watchEndpoint = false, bool $movePortsIfTaken = false): void
+    private function waitUntilRestateReady(float $deadline, bool $movePortsIfTaken = false): void
     {
         for ($attempt = 1; ; $attempt++) {
             try {
-                $this->waitUntilRestateAnswers($deadline, $watchEndpoint);
+                $this->waitUntilRestateAnswers($deadline);
 
                 return;
             } catch (TestEnvironmentException $exception) {
@@ -929,15 +833,15 @@ final class RestateTestEnvironment
                     throw new TestEnvironmentException(sprintf('%s (the external Restate at %s)', $exception->getMessage(), $this->restate->adminUrl), 0, $exception);
                 }
                 $portTaken = $this->restateProcess !== null && !$this->restateProcess->isRunning()
-                    && preg_match(self::PORT_TAKEN, $this->restateLogSince($this->restateLaunchOffset)) === 1;
-                if (!$portTaken || $attempt >= self::PORT_ATTEMPTS || microtime(true) >= $deadline) {
+                    && preg_match(Startup::PORT_TAKEN, $this->restateLogSince($this->restateLaunchOffset)) === 1;
+                if (!$portTaken || $attempt >= Startup::PORT_ATTEMPTS || microtime(true) >= $deadline) {
                     throw $exception;
                 }
             }
 
             $this->restateProcess = null;
             if ($movePortsIfTaken) {
-                [$this->ingressPort, $this->adminPort, $this->nodePort] = self::freePorts('127.0.0.1', 3);
+                [$this->ingressPort, $this->adminPort, $this->nodePort] = Startup::freePorts('127.0.0.1', 3);
             } else {
                 usleep(500_000);
             }
@@ -945,18 +849,17 @@ final class RestateTestEnvironment
         }
     }
 
-    private function waitUntilRestateAnswers(float $deadline, bool $watchEndpoint): void
+    private function waitUntilRestateAnswers(float $deadline): void
     {
-        $watch = array_filter(['Restate' => $this->restateProcess, 'endpoint' => $watchEndpoint ? $this->endpointProcess : null]);
-        $this->waitUntil('the Restate admin API is healthy', $deadline, fn (): bool => Http::isOk('GET', $this->adminUrl() . '/health'), $watch);
-        $this->waitUntil('the Restate ingress is healthy', $deadline, fn (): bool => Http::isOk('GET', $this->ingressUrl() . '/restate/health'), $watch);
+        Startup::waitUntil('the Restate admin API is healthy', $deadline, fn (): bool => Http::isOk('GET', $this->adminUrl() . '/health'), $this->restateProcess, 'Restate');
+        Startup::waitUntil('the Restate ingress is healthy', $deadline, fn (): bool => Http::isOk('GET', $this->ingressUrl() . '/restate/health'), $this->restateProcess, 'Restate');
         // Health turns green before the partition processors run; until then the ingress refuses invocations.
-        $this->waitUntil('Restate partitions are ready', $deadline, fn (): bool => Http::isOk(
+        Startup::waitUntil('Restate partitions are ready', $deadline, fn (): bool => Http::isOk(
             'POST',
             $this->adminUrl() . '/query',
             '{"query":"SELECT count(1) FROM sys_invocation"}',
             ['Content-Type' => 'application/json', 'Accept' => 'application/json'],
-        ), $watch);
+        ), $this->restateProcess, 'Restate');
     }
 
     /**
@@ -1000,76 +903,13 @@ final class RestateTestEnvironment
         return is_file($path) ? (string) @file_get_contents($path, offset: $offset) : '';
     }
 
-    /**
-     * Wait for the endpoint's `/health`. An endpoint that exits because its port is taken is started again: on a new
-     * port before it is registered (`$movePortIfTaken`), else on the same one once it is free.
-     */
-    private function waitUntilEndpointHealthy(float $deadline, bool $movePortIfTaken = false): void
-    {
-        for ($attempt = 1; ; $attempt++) {
-            try {
-                $this->waitUntil('the endpoint is healthy at ' . $this->endpointUrl() . '/health', $deadline, fn (): bool => Http::isOk('GET', $this->endpointUrl() . '/health'), $this->endpointProcess);
-
-                return;
-            } catch (TestEnvironmentException $exception) {
-                if ($this->endpoint instanceof ExternalEndpoint) {
-                    throw $exception;
-                }
-                $portTaken = !$this->isEndpointRunning() && preg_match(self::PORT_TAKEN, $this->endpointLog($this->endpointLaunchOffset)) === 1;
-                if (!$portTaken || $attempt >= self::PORT_ATTEMPTS || microtime(true) >= $deadline) {
-                    throw $exception;
-                }
-            }
-
-            $this->discardEndpoint();
-            if ($movePortIfTaken) {
-                $this->endpointPort = self::freePort($this->bindAddress);
-            } else {
-                usleep(500_000);
-            }
-            $this->launchEndpoint();
-        }
-    }
-
-    /**
-     * @param \Closure(): bool $ready
-     * @param Process|array<string, Process>|null $watch fail as soon as this process exits (the endpoint), or one of
-     *                                                  these (by what they are)
-     */
-    private function waitUntil(string $condition, float $deadline, \Closure $ready, Process|array|null $watch = null): void
-    {
-        $watch = $watch instanceof Process ? ['endpoint' => $watch] : ($watch ?? []);
-        while (true) {
-            foreach ($watch as $what => $process) {
-                if (!$process->isRunning()) {
-                    throw new TestEnvironmentException("The {$what} exited while waiting until {$condition}.");
-                }
-            }
-            if ($ready()) {
-                return;
-            }
-            if (microtime(true) >= $deadline) {
-                throw new TestEnvironmentException(sprintf('Timed out waiting until %s.', $condition));
-            }
-            usleep(100_000);
-        }
-    }
-
     private function deadline(?float $timeoutSeconds): float
     {
         return microtime(true) + ($timeoutSeconds ?? (float) $this->restate->startupTimeoutSeconds);
     }
 
-    /** @param list<string> $command */
-    private function containerCommand(array $command, string $what): void
-    {
-        [$exitCode, $stdout, $stderr] = Process::run($command);
-        if ($exitCode !== 0) {
-            throw new TestEnvironmentException(sprintf("Could not %s: `%s` failed (exit %d):\n%s", $what, implode(' ', $command), $exitCode, trim($stdout . $stderr)));
-        }
-    }
-
-    private function logTails(int $endpointLogOffset = 0): string
+    /** @param int|array<string, int> $endpointLogOffset */
+    private function logTails(int|array $endpointLogOffset = 0): string
     {
         $output = '';
         $restateLog = $this->restateContainer ?? $this->restateBinary ?? ($this->restate instanceof ExternalRestate ? $this->restate->logFile : null);
@@ -1077,40 +917,30 @@ final class RestateTestEnvironment
             $output .= sprintf("\n--- Restate log (%s, last %d lines) ---\n%s", $restateLog, self::RESTATE_LOG_TAIL_LINES, $this->restateLog());
         }
 
-        $lines = explode("\n", rtrim($this->endpointLog($endpointLogOffset), "\n"));
+        foreach ($this->endpoints as $name => $endpoint) {
+            $offset = is_array($endpointLogOffset) ? ($endpointLogOffset[$name] ?? 0) : $endpointLogOffset;
+            $lines = explode("\n", rtrim($endpoint->log($offset), "\n"));
+            $output .= sprintf(
+                "\n--- Endpoint \"%s\" log (last %d lines) ---\n%s\n",
+                $name,
+                self::ENDPOINT_LOG_TAIL_LINES,
+                implode("\n", array_slice($lines, -self::ENDPOINT_LOG_TAIL_LINES)),
+            );
+        }
 
-        return $output . sprintf(
-            "\n--- Endpoint log (last %d lines) ---\n%s\n",
-            self::ENDPOINT_LOG_TAIL_LINES,
-            implode("\n", array_slice($lines, -self::ENDPOINT_LOG_TAIL_LINES)),
-        );
+        return $output;
     }
 
     private function shutdown(): void
     {
-        $error = error_get_last();
-        if (!$this->stopped && $error !== null && in_array($error['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true)) {
-            $this->dumpLogs();
+        try {
+            $error = error_get_last();
+            if (!$this->stopped && $error !== null && in_array($error['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true)) {
+                $this->dumpLogs();
+            }
+        } finally {
+            $this->stop();
         }
-
-        $this->stop();
-    }
-
-    /** The log of the endpoint the harness runs, or the log file of an {@see ExternalEndpoint} (without one, a path that does not exist). */
-    private function endpointLogPath(): string
-    {
-        if ($this->endpoint instanceof ExternalEndpoint) {
-            return $this->endpoint->logFile ?? $this->workDir . '/no-endpoint-log';
-        }
-
-        return $this->workDir . '/endpoint.log';
-    }
-
-    /** Whether Restate reaches the test host on loopback, so an endpoint the harness serves need not listen on the network. */
-    private function restateOnTestHost(): bool
-    {
-        return $this->restate instanceof RestateProcess
-            || ($this->restate instanceof ExternalRestate && in_array($this->restate->testHost, ['127.0.0.1', 'localhost', '[::1]'], true));
     }
 
     private function requireOwnRestate(string $what): void
@@ -1120,23 +950,12 @@ final class RestateTestEnvironment
         }
     }
 
-    private function requireOwnEndpoint(string $what): void
-    {
-        if ($this->endpoint instanceof ExternalEndpoint) {
-            throw new TestEnvironmentException(sprintf(
-                'The endpoint at %s runs outside the harness (ExternalEndpoint) and %s by it: run the test with an endpoint the harness serves (PhpCliServer, EndpointContainer).',
-                $this->endpoint->url,
-                $what,
-            ));
-        }
-    }
-
     private static function externalRestate(string $what): string
     {
         return "Restate runs outside the harness (ExternalRestate) and {$what}: run the test with a Restate the harness starts (RestateContainer, RestateProcess).";
     }
 
-    private static function findRuntime(?string $configured): string
+    private static function findRuntime(?string $configured, ?string $endpointName = null): string
     {
         if ($configured !== null) {
             return Process::findExecutable($configured) ?? throw new TestEnvironmentException(
@@ -1145,7 +964,8 @@ final class RestateTestEnvironment
         }
 
         return Process::findExecutable('docker') ?? Process::findExecutable('podman') ?? throw new TestEnvironmentException(
-            'No container runtime found: the Restate test environment needs `docker` or `podman` on PATH '
+            ($endpointName === null ? '' : "Endpoint \"{$endpointName}\": ")
+            . 'No container runtime found: the Restate test environment needs `docker` or `podman` on PATH '
             . '(or RestateContainer::withContainerRuntime()).',
         );
     }
@@ -1158,63 +978,6 @@ final class RestateTestEnvironment
             . 'or the binary given to RestateProcess::withBinary().',
             str_contains($binary, DIRECTORY_SEPARATOR) ? $binary : "`{$binary}` on PATH",
         ));
-    }
-
-    /** vendor/autoload.php of the project the SDK is installed in. */
-    private static function composerAutoloader(): ?string
-    {
-        if (!class_exists(\Composer\Autoload\ClassLoader::class, false)) {
-            return null;
-        }
-
-        $file = new \ReflectionClass(\Composer\Autoload\ClassLoader::class)->getFileName();
-        $autoloader = is_string($file) ? dirname($file, 2) . '/autoload.php' : null;
-
-        return $autoloader !== null && is_file($autoloader) ? $autoloader : null;
-    }
-
-    /** The root of the project the SDK is installed in: the directory holding vendor/. */
-    private static function projectRoot(): ?string
-    {
-        $autoloader = self::composerAutoloader();
-
-        return $autoloader === null ? null : dirname($autoloader, 2);
-    }
-
-    private static function freePort(string $bindAddress): int
-    {
-        [$port] = self::freePorts($bindAddress, 1) + [0];
-
-        return $port;
-    }
-
-    /**
-     * Distinct ports that are free on the address right now (all held open together while choosing, so they differ).
-     * The caller must cope with another process taking one before it binds it.
-     *
-     * @return list<int>
-     */
-    private static function freePorts(string $bindAddress, int $count): array
-    {
-        $sockets = [];
-        $ports = [];
-        try {
-            for ($i = 0; $i < max(1, $count); $i++) {
-                $socket = @stream_socket_server('tcp://' . Commands::host($bindAddress) . ':0', $errorCode, $errorMessage);
-                if ($socket === false) {
-                    throw new TestEnvironmentException("Cannot listen on {$bindAddress}: {$errorMessage}");
-                }
-                $sockets[] = $socket;
-                $name = (string) stream_socket_get_name($socket, false);
-                $ports[] = (int) substr($name, (int) strrpos($name, ':') + 1);
-            }
-        } finally {
-            foreach ($sockets as $socket) {
-                fclose($socket);
-            }
-        }
-
-        return $ports;
     }
 
     /**

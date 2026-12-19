@@ -36,16 +36,21 @@ use Restate\Testing\RestateTestEnvironment;
  *
  * Every test class with the same configuration shares one environment per PHP process ({@see RestateTestEnvironment::shared()}),
  * started before the first test that uses it and stopped when PHPUnit exits. When a test fails, the Restate log and
- * what the endpoint logged during that test are written to stderr.
+ * what each endpoint logged during that test are written to stderr.
  *
  * Restate state outlives a test: use fresh keys (virtual object keys, workflow ids, idempotency keys) per test.
  */
 trait InteractsWithRestate
 {
-    private int $restateEndpointLogOffset = 0;
+    /** @var array<string, int> */
+    private array $restateEndpointLogOffsets = [];
 
-    /** The endpoint under test. */
-    abstract protected static function restateEndpoint(): PhpCliServer|EndpointContainer|ExternalEndpoint;
+    /**
+     * One endpoint or a set of independently managed, named endpoints.
+     *
+     * @return PhpCliServer|EndpointContainer|ExternalEndpoint|array<string, PhpCliServer|EndpointContainer|ExternalEndpoint>
+     */
+    abstract protected static function restateEndpoint(): PhpCliServer|EndpointContainer|ExternalEndpoint|array;
 
     /**
      * The Restate server to start; override to pin another image, configure it, or run it as a process
@@ -59,13 +64,17 @@ trait InteractsWithRestate
 
     protected static function restate(): RestateTestEnvironment
     {
-        return RestateTestEnvironment::shared(static::restateEndpoint(), static::restateContainer());
+        $endpoint = static::restateEndpoint();
+
+        return is_array($endpoint)
+            ? RestateTestEnvironment::sharedWithEndpoints($endpoint, static::restateContainer())
+            : RestateTestEnvironment::shared($endpoint, static::restateContainer());
     }
 
     #[Before]
     protected function startRestateEnvironment(): void
     {
-        $this->restateEndpointLogOffset = self::restate()->endpointLogSize();
+        $this->restateEndpointLogOffsets = self::restate()->endpointLogOffsets();
     }
 
     #[After]
@@ -77,7 +86,7 @@ trait InteractsWithRestate
         }
 
         try {
-            self::restate()->dumpLogs($this->restateEndpointLogOffset);
+            self::restate()->dumpLogs($this->restateEndpointLogOffsets);
         } catch (\Throwable) {
             // The environment did not start; the exception that reported it carries its logs.
         }

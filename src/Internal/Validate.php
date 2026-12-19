@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Restate\Testing\Internal;
 
+use Restate\Testing\EndpointContainer;
+use Restate\Testing\ExternalEndpoint;
+use Restate\Testing\PhpCliServer;
+
 /**
  * Argument checks shared by the test harness configuration.
  *
@@ -13,6 +17,25 @@ final class Validate
 {
     private function __construct()
     {
+    }
+
+    /**
+     * @param array<array-key, mixed> $endpoints
+     * @phpstan-assert non-empty-array<string, PhpCliServer|EndpointContainer|ExternalEndpoint> $endpoints
+     */
+    public static function endpoints(array $endpoints): void
+    {
+        if ($endpoints === []) {
+            throw new \InvalidArgumentException('Provide at least one named endpoint.');
+        }
+        foreach ($endpoints as $name => $endpoint) {
+            if (!is_string($name) || preg_match('/\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/', $name) !== 1) {
+                throw new \InvalidArgumentException(sprintf('Invalid endpoint name %s: use a string key matching [A-Za-z0-9_][A-Za-z0-9_.-]*.', json_encode($name)));
+            }
+            if (!$endpoint instanceof PhpCliServer && !$endpoint instanceof EndpointContainer && !$endpoint instanceof ExternalEndpoint) {
+                throw new \InvalidArgumentException("Endpoint \"{$name}\" must be a PhpCliServer, EndpointContainer or ExternalEndpoint.");
+            }
+        }
     }
 
     /** @return non-empty-string the real path of an existing file */

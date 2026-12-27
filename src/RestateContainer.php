@@ -16,7 +16,7 @@ use Restate\Testing\Internal\Validate;
 final readonly class RestateContainer
 {
     /** The Restate server this SDK release is tested against. */
-    public const string DEFAULT_IMAGE = 'docker.restate.dev/restatedev/restate:1.8.1';
+    public const string DEFAULT_IMAGE = 'docker.restate.dev/restatedev/restate:1.8.2';
 
     public const int DEFAULT_STARTUP_TIMEOUT_SECONDS = 60;
 
